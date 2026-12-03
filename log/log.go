@@ -84,6 +84,21 @@ var callerFormatter = func(file string, line int) string {
 	return strings.TrimPrefix(file, sourceDir) + ":" + strconv.Itoa(line)
 }
 
+// CallerFormatter formats file and line with the formatter set by SetCallerFormatter.
+// If line is omitted, it is parsed from a trailing ":<line>" in file (for example
+// "/path/to/file.go:42"); if that fails, line is 0 and file is left unchanged.
+func CallerFormatter(file string, line ...int) string {
+	if len(line) > 0 {
+		return callerFormatter(file, line[0])
+	}
+	if idx := strings.LastIndex(file, ":"); idx >= 0 {
+		if n, err := strconv.Atoi(file[idx+1:]); err == nil && n >= 0 {
+			return callerFormatter(file[:idx], n)
+		}
+	}
+	return callerFormatter(file, 0)
+}
+
 // SetCallerFormatter replaces the function that formats caller file and line values.
 func SetCallerFormatter(f func(file string, line int) string) {
 	callerFormatter = f
