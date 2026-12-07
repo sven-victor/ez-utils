@@ -36,6 +36,25 @@ import (
 // SecretEnvName is the environment variable that holds the default encryption key.
 var SecretEnvName = "GLOBAL_ENCRYPT_KEY"
 
+// Ciphertext version markers returned by Version / CipherVersion.
+const (
+	VersionNone = ""
+	VersionV1   = "v1"
+	VersionV2   = "v2"
+)
+
+var (
+	// ErrLegacyCiphertext is returned when a binding was requested but the
+	// ciphertext is the v1 envelope that does not carry a binding.
+	ErrLegacyCiphertext = errors.New("legacy ciphertext: binding not present")
+	// ErrBindingRequired is returned when decrypting a v2 ciphertext without a binding.
+	ErrBindingRequired = errors.New("binding required for this ciphertext")
+	// ErrBindingMismatch is returned when the provided binding does not match the envelope.
+	ErrBindingMismatch = errors.New("binding mismatch")
+	// ErrBindingEncrypt is returned when a binding was requested but encryption could not run.
+	ErrBindingEncrypt = errors.New("cannot encrypt with binding")
+)
+
 func init() {
 	key := os.Getenv(SecretEnvName)
 	switch len(key) {
@@ -54,12 +73,13 @@ func pkcs5Padding(data []byte, blockSize int) ([]byte, int) {
 	return append(data, slice2...), padding
 }
 
-// EncryptOptions selects the algorithm, block mode, and padding used by Encrypt.
+// EncryptOptions selects the algorithm, block mode, padding, and optional binding.
 type EncryptOptions struct {
 	algo    EncryptionAlgorithm
 	mode    BlockMode
 	padding PaddingMethod
 	fixAlgo bool
+	binding string
 }
 
 // NewEncryptOptions returns EncryptOptions with 3DES, CBC, and PKCS5 defaults, then applies ofs.
@@ -92,6 +112,16 @@ func WithMode(mode BlockMode) WithOptionsFunc {
 func WithPadding(padding PaddingMethod) WithOptionsFunc {
 	return func(o *EncryptOptions) {
 		o.padding = padding
+	}
+}
+
+// WithBinding associates ciphertext with an application-defined destination
+// (for example a hostname). The binding is stored in the v2 envelope and used
+// to derive the encryption key, so the same ciphertext cannot be decrypted for
+// a different binding.
+func WithBinding(binding string) WithOptionsFunc {
+	return func(o *EncryptOptions) {
+		o.binding = binding
 	}
 }
 
@@ -133,12 +163,55 @@ func fixAlgo(key string, o *EncryptOptions) string {
 	return key
 }
 
+func deriveBoundKey(key, binding string) string {
+	sum := sha256.New()
+	_, _ = sum.Write([]byte(key))
+	_, _ = sum.Write([]byte{0})
+	_, _ = sum.Write([]byte(binding))
+	return string(sum.Sum(nil))
+}
+
+func encodeBinding(binding string) string {
+	return base64.StdEncoding.WithPadding(base64.NoPadding).EncodeToString([]byte(binding))
+}
+
+func decodeBinding(encoded string) (string, error) {
+	raw, err := base64.StdEncoding.WithPadding(base64.NoPadding).DecodeString(encoded)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// CipherVersion reports the envelope version of s without decrypting it.
+func CipherVersion(s string) string {
+	if !strings.HasPrefix(s, ciphertextPrefix+"$") {
+		return VersionNone
+	}
+	rest := s[len(ciphertextPrefix)+1:]
+	if strings.HasPrefix(rest, "v2$") {
+		return VersionV2
+	}
+	if rest == "" {
+		return VersionNone
+	}
+	return VersionV1
+}
+
 // Encrypt encrypts originalBytes with key and returns a prefixed ciphertext string.
+// When o carries a binding, the result is a v2 envelope bound to that value.
 func Encrypt(originalBytes []byte, key string, o *EncryptOptions) (string, error) {
 	if o == nil {
 		o = NewEncryptOptions(WithFixAlgo)
 	}
-	if o.fixAlgo {
+	if o.binding != "" {
+		if key == "" {
+			return "", ErrBindingEncrypt
+		}
+		key = deriveBoundKey(key, o.binding)
+		o.algo = AlgorithmAES
+		o.fixAlgo = false
+	} else if o.fixAlgo {
 		key = fixAlgo(key, o)
 	}
 	block, err := o.algo.NewCipher([]byte(key))
@@ -166,21 +239,72 @@ func Encrypt(originalBytes []byte, key string, o *EncryptOptions) (string, error
 	}
 	args = append(args, iv...)
 	blockMode := o.mode.NewEncrypter(block, iv)
+	if blockMode == nil {
+		return "", errors.New("unsupported block mode")
+	}
 	cipherBytes := make([]byte, len(paddingBytes))
 	blockMode.CryptBlocks(cipherBytes, paddingBytes)
-	prefix := fmt.Sprintf("%s$%s$%s$", ciphertextPrefix, o.algo, base64.StdEncoding.WithPadding(base64.NoPadding).EncodeToString(args))
-	return prefix + base64.StdEncoding.WithPadding(base64.NoPadding).EncodeToString(cipherBytes), nil
+	argsB64 := base64.StdEncoding.WithPadding(base64.NoPadding).EncodeToString(args)
+	cipherB64 := base64.StdEncoding.WithPadding(base64.NoPadding).EncodeToString(cipherBytes)
+	if o.binding != "" {
+		return fmt.Sprintf("%s$v2$%s$%s$%s$%s",
+			ciphertextPrefix,
+			o.algo,
+			encodeBinding(o.binding),
+			argsB64,
+			cipherB64,
+		), nil
+	}
+	return fmt.Sprintf("%s$%s$%s$%s", ciphertextPrefix, o.algo, argsB64, cipherB64), nil
 }
 
 const ciphertextPrefix = "{CRYPT}"
 
+func applyDecryptOptions(ofs ...WithOptionsFunc) *EncryptOptions {
+	if len(ofs) == 0 {
+		return &EncryptOptions{}
+	}
+	return NewEncryptOptions(ofs...)
+}
+
 // Decrypt decrypts a string produced by Encrypt and returns the original bytes.
-func Decrypt(cipherString, key string) ([]byte, error) {
+// Optional WithBinding must be supplied for v2 ciphertext and must match the envelope.
+func Decrypt(cipherString, key string, ofs ...WithOptionsFunc) (plain []byte, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			plain = nil
+			err = fmt.Errorf("invalid ciphertext")
+		}
+	}()
+
+	o := applyDecryptOptions(ofs...)
+	version := CipherVersion(cipherString)
+	switch version {
+	case VersionNone:
+		return nil, errors.New("invalid ciphertext")
+	case VersionV1:
+		if o.binding != "" {
+			return nil, ErrLegacyCiphertext
+		}
+		return decryptV1(cipherString, key)
+	case VersionV2:
+		return decryptV2(cipherString, key, o.binding)
+	default:
+		return nil, errors.New("unsupported ciphertext version")
+	}
+}
+
+func normalizeKey(key string) string {
 	switch len(key) {
 	case 8, 16, 24, 32:
+		return key
 	default:
-		key = string(NewHash(sha256.New, []byte(key)))
+		return string(NewHash(sha256.New, []byte(key)))
 	}
+}
+
+func decryptV1(cipherString, key string) ([]byte, error) {
+	key = normalizeKey(key)
 	if len(cipherString) <= len(ciphertextPrefix)+5 {
 		return nil, errors.New("invalid ciphertext")
 	}
@@ -190,28 +314,69 @@ func Decrypt(cipherString, key string) ([]byte, error) {
 	}
 
 	buf := bytes.NewBufferString(cipherString[len(ciphertextPrefix)+1:])
-	var algo EncryptionAlgorithm
-	{
-		if algoStr, err := buf.ReadString('$'); err != nil {
-			return nil, err
-		} else if len(algoStr) < 1 || len(algoStr) > 3 {
-			return nil, errors.New("invalid encryption algorithm: " + strings.TrimSuffix(algoStr, "$"))
-		} else {
-			algoStr = algoStr[:len(algoStr)-1]
-			if len(algoStr) == 1 {
-				algoStr = "0" + algoStr
-			}
-			algos, err := hex.DecodeString(algoStr)
-			if err != nil {
-				return nil, err
-			}
-			algo = EncryptionAlgorithm(algos[0])
-		}
+	algo, err := readAlgo(buf)
+	if err != nil {
+		return nil, err
 	}
 	block, err := algo.NewCipher([]byte(key))
 	if err != nil {
 		return nil, err
 	}
+	return decryptBody(buf, block)
+}
+
+func decryptV2(cipherString, key, binding string) ([]byte, error) {
+	if binding == "" {
+		return nil, ErrBindingRequired
+	}
+	if !strings.HasPrefix(cipherString, ciphertextPrefix+"$v2$") {
+		return nil, errors.New("invalid ciphertext")
+	}
+	buf := bytes.NewBufferString(cipherString[len(ciphertextPrefix)+len("$v2$"):])
+	algo, err := readAlgo(buf)
+	if err != nil {
+		return nil, err
+	}
+	bindingField, err := buf.ReadString('$')
+	if err != nil {
+		return nil, err
+	}
+	bindingField = strings.TrimSuffix(bindingField, "$")
+	envelopeBinding, err := decodeBinding(bindingField)
+	if err != nil {
+		return nil, errors.New("invalid ciphertext binding")
+	}
+	if envelopeBinding != binding {
+		return nil, ErrBindingMismatch
+	}
+	derived := deriveBoundKey(key, binding)
+	block, err := algo.NewCipher([]byte(derived))
+	if err != nil {
+		return nil, err
+	}
+	return decryptBody(buf, block)
+}
+
+func readAlgo(buf *bytes.Buffer) (EncryptionAlgorithm, error) {
+	algoStr, err := buf.ReadString('$')
+	if err != nil {
+		return 0, err
+	}
+	if len(algoStr) < 1 || len(algoStr) > 3 {
+		return 0, errors.New("invalid encryption algorithm: " + strings.TrimSuffix(algoStr, "$"))
+	}
+	algoStr = algoStr[:len(algoStr)-1]
+	if len(algoStr) == 1 {
+		algoStr = "0" + algoStr
+	}
+	algos, err := hex.DecodeString(algoStr)
+	if err != nil {
+		return 0, err
+	}
+	return EncryptionAlgorithm(algos[0]), nil
+}
+
+func decryptBody(buf *bytes.Buffer, block cipher.Block) ([]byte, error) {
 	args, err := buf.ReadBytes('$')
 	if err != nil {
 		return nil, err
@@ -221,8 +386,14 @@ func Decrypt(cipherString, key string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(args) < 5 {
+		return nil, errors.New("invalid ciphertext")
+	}
 
 	iv := args[5:]
+	if len(iv) < block.BlockSize() {
+		return nil, errors.New("invalid ciphertext")
+	}
 	if len(iv) >= 5 {
 		args[0] = iv[0] ^ args[0]
 		args[1] = iv[1] ^ args[1]
@@ -238,10 +409,19 @@ func Decrypt(cipherString, key string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(cipherBytes) == 0 || len(cipherBytes)%block.BlockSize() != 0 {
+		return nil, errors.New("invalid ciphertext")
+	}
 	blockMode := mode.NewDecrypter(block, iv)
+	if blockMode == nil {
+		return nil, errors.New("unsupported block mode")
+	}
 	paddingBytes := make([]byte, len(cipherBytes))
 	blockMode.CryptBlocks(paddingBytes, cipherBytes)
 	paddingLength := int(binary.BigEndian.Uint32(args[1:5]))
+	if paddingLength < 0 || paddingLength > len(paddingBytes) {
+		return nil, errors.New("invalid ciphertext")
+	}
 	originalBytes, err := padding.UnPadding(paddingBytes, paddingLength)
 	if err != nil {
 		return nil, err
@@ -336,6 +516,9 @@ func (p PaddingMethod) Padding(data []byte, blockSize int) ([]byte, int, error) 
 func (p PaddingMethod) UnPadding(data []byte, paddingLength int) ([]byte, error) {
 	switch p {
 	case PKCS5Padding:
+		if paddingLength < 0 || paddingLength > len(data) {
+			return nil, errors.New("invalid padding")
+		}
 		return data[:(len(data) - int(paddingLength))], nil
 	default:
 		return nil, fmt.Errorf("unknown padding 0x%X", p)

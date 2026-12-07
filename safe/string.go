@@ -28,11 +28,13 @@ import (
 
 // String stores a value that is encrypted at rest using SecretEnvName or an explicit secret.
 type String struct {
-	value  string
-	secret string
+	value   string
+	secret  string
+	binding string
+	err     error
 }
 
-// Reset clears the encrypted value and secret.
+// Reset clears the encrypted value, secret, and binding.
 func (e *String) Reset() { *e = String{} }
 
 func (e *String) getSecret() string {
@@ -42,16 +44,52 @@ func (e *String) getSecret() string {
 	return os.Getenv(SecretEnvName)
 }
 
+func (e *String) encryptOptions(extra ...WithOptionsFunc) *EncryptOptions {
+	ofs := []WithOptionsFunc{WithFixAlgo}
+	if e.binding != "" {
+		ofs = append(ofs, WithBinding(e.binding))
+	}
+	ofs = append(ofs, extra...)
+	return NewEncryptOptions(ofs...)
+}
+
+func (e *String) decryptOptions() []WithOptionsFunc {
+	if e.binding == "" {
+		return nil
+	}
+	return []WithOptionsFunc{WithBinding(e.binding)}
+}
+
+// Version reports the ciphertext envelope version of the stored value.
+func (e String) Version() string {
+	return CipherVersion(e.value)
+}
+
 // String returns the ciphertext form of the value, encrypting plaintext when a secret is available.
+// When a binding is set and encryption fails, an empty string is returned instead of plaintext.
 func (e *String) String() string {
+	if e == nil {
+		return ""
+	}
+	if e.err != nil && e.value == "" {
+		return ""
+	}
 	if e.value == "" {
 		return ""
 	}
 	if !strings.HasPrefix(e.value, ciphertextPrefix) {
 		if secret := e.getSecret(); secret != "" {
-			if value, err := Encrypt([]byte(e.value), e.secret, nil); err == nil {
+			if value, err := Encrypt([]byte(e.value), secret, e.encryptOptions()); err == nil {
 				e.value = value
+				e.secret = secret
+				e.err = nil
+			} else if e.binding != "" {
+				e.err = err
+				return ""
 			}
+		} else if e.binding != "" {
+			e.err = ErrBindingEncrypt
+			return ""
 		}
 	}
 	return e.value
@@ -83,12 +121,22 @@ func (e *String) UnmarshalJSON(bytes []byte) (err error) {
 	if err = json.Unmarshal(bytes, &e.value); err != nil {
 		return err
 	}
+	e.err = nil
 	if !strings.HasPrefix(e.value, ciphertextPrefix) {
 		if secret := e.getSecret(); secret != "" {
-			if e.value, err = Encrypt([]byte(e.value), secret, nil); err != nil {
+			if e.value, err = Encrypt([]byte(e.value), secret, e.encryptOptions()); err != nil {
+				if e.binding != "" {
+					e.value = ""
+					e.err = err
+					return err
+				}
 				return err
 			}
 			e.secret = secret
+		} else if e.binding != "" {
+			e.value = ""
+			e.err = ErrBindingEncrypt
+			return ErrBindingEncrypt
 		}
 	}
 	return nil
@@ -99,12 +147,22 @@ func (e *String) UnmarshalYAML(value *yaml.Node) (err error) {
 	if err := value.Decode(&e.value); err != nil {
 		return err
 	}
+	e.err = nil
 	if !strings.HasPrefix(e.value, ciphertextPrefix) {
 		if secret := e.getSecret(); secret != "" {
-			if e.value, err = Encrypt([]byte(e.value), secret, nil); err != nil {
+			if e.value, err = Encrypt([]byte(e.value), secret, e.encryptOptions()); err != nil {
+				if e.binding != "" {
+					e.value = ""
+					e.err = err
+					return err
+				}
 				return err
 			}
 			e.secret = secret
+		} else if e.binding != "" {
+			e.value = ""
+			e.err = ErrBindingEncrypt
+			return ErrBindingEncrypt
 		}
 	}
 	return nil
@@ -112,12 +170,19 @@ func (e *String) UnmarshalYAML(value *yaml.Node) (err error) {
 
 // UnsafeString decrypts and returns the plaintext value.
 func (e String) UnsafeString() (string, error) {
+	if e.err != nil && e.value == "" {
+		return "", e.err
+	}
 	if e.value == "" {
 		return "", nil
 	}
 	if strings.HasPrefix(e.value, ciphertextPrefix) {
-		if secret := e.getSecret(); secret != "" {
-			decrypt, err := Decrypt(e.value, secret)
+		secret := e.getSecret()
+		if secret == "" && e.binding != "" {
+			return "", ErrBindingEncrypt
+		}
+		if secret != "" || CipherVersion(e.value) == VersionV2 {
+			decrypt, err := Decrypt(e.value, secret, e.decryptOptions()...)
 			return string(decrypt), err
 		}
 	}
@@ -136,11 +201,21 @@ func (*String) GormDataType() string {
 
 // SetValue stores value, encrypting it when a secret is available and value is plaintext.
 func (e *String) SetValue(value string) (err error) {
+	e.err = nil
 	if !strings.HasPrefix(value, ciphertextPrefix) {
 		if secret := e.getSecret(); secret != "" && value != "" {
 			e.secret = secret
-			e.value, err = Encrypt([]byte(value), e.secret, nil)
+			e.value, err = Encrypt([]byte(value), e.secret, e.encryptOptions())
+			if err != nil {
+				e.value = ""
+				e.err = err
+			}
 			return err
+		}
+		if e.binding != "" && value != "" {
+			e.value = ""
+			e.err = ErrBindingEncrypt
+			return ErrBindingEncrypt
 		}
 	}
 	e.value = value
@@ -148,14 +223,20 @@ func (e *String) SetValue(value string) (err error) {
 }
 
 // UpdateSecret re-encrypts the current plaintext with secret and stores that key.
+// An existing binding is preserved and produces a v2 envelope.
 func (e *String) UpdateSecret(secret string) {
 	plain, err := e.UnsafeString()
 	if err != nil {
 		return
 	}
 	if len(secret) != 0 {
-		if safeString, err := Encrypt([]byte(plain), secret, nil); err == nil {
+		opts := e.encryptOptions()
+		if safeString, err := Encrypt([]byte(plain), secret, opts); err == nil {
 			e.value = safeString
+			e.err = nil
+		} else if e.binding != "" {
+			e.err = err
+			return
 		}
 	}
 	e.secret = secret
@@ -164,6 +245,18 @@ func (e *String) UpdateSecret(secret string) {
 // SetSecret records the key used to encrypt and decrypt the value without changing the stored ciphertext.
 func (e *String) SetSecret(secret string) {
 	e.secret = secret
+}
+
+// SetBinding records the destination binding used to encrypt and decrypt the value
+// without changing the stored ciphertext. Use this after Scan when the binding is
+// known from application data rather than from NewEncryptedString options.
+func (e *String) SetBinding(binding string) {
+	e.binding = binding
+}
+
+// Binding returns the destination binding associated with this value, if any.
+func (e String) Binding() string {
+	return e.binding
 }
 
 // Scan implements the Scanner interface.
@@ -176,6 +269,7 @@ func (e *String) Scan(value any) error {
 	default:
 		return fmt.Errorf("failed to resolve field, type exception: %T", value)
 	}
+	e.err = nil
 	return nil
 }
 
@@ -199,15 +293,37 @@ func (e *String) Equal(n String) bool {
 }
 
 // NewEncryptedString encrypts plain with secret and returns a String holding the ciphertext.
-func NewEncryptedString(plain, secret string) *String {
-	if !strings.HasPrefix(plain, ciphertextPrefix) {
-		if len(secret) > 0 {
-			if safeString, err := Encrypt([]byte(plain), secret, nil); err == nil {
-				return &String{value: safeString, secret: secret}
-			}
+// Optional WithBinding produces a v2 envelope bound to that destination. Existing
+// ciphertext is stored as-is; decrypting it later still requires a matching binding
+// when the envelope is v2, and returns ErrLegacyCiphertext when a binding is set on v1.
+func NewEncryptedString(plain, secret string, ofs ...WithOptionsFunc) *String {
+	o := NewEncryptOptions(append([]WithOptionsFunc{WithFixAlgo}, ofs...)...)
+	e := &String{secret: secret, binding: o.binding}
+	if strings.HasPrefix(plain, ciphertextPrefix) {
+		e.value = plain
+		return e
+	}
+	if o.binding != "" {
+		if secret == "" {
+			e.err = ErrBindingEncrypt
+			return e
+		}
+		safeString, err := Encrypt([]byte(plain), secret, o)
+		if err != nil {
+			e.err = err
+			return e
+		}
+		e.value = safeString
+		return e
+	}
+	if len(secret) > 0 {
+		if safeString, err := Encrypt([]byte(plain), secret, o); err == nil {
+			e.value = safeString
+			return e
 		}
 	}
-	return &String{value: plain, secret: secret}
+	e.value = plain
+	return e
 }
 
 // SafeStringHookFunc returns a mapstructure.DecodeHookFunc that converts strings into String values.
@@ -227,7 +343,7 @@ func SafeStringHookFunc() func(f reflect.Type, t reflect.Type, data interface{})
 			dt.secret = dt.getSecret()
 			if !strings.HasPrefix(dt.value, ciphertextPrefix) {
 				if secret := dt.getSecret(); secret != "" {
-					if dt.value, err = Encrypt([]byte(dt.value), secret, nil); err != nil {
+					if dt.value, err = Encrypt([]byte(dt.value), secret, NewEncryptOptions(WithFixAlgo)); err != nil {
 						return String{}, err
 					}
 					dt.secret = secret
