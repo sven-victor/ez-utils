@@ -57,15 +57,15 @@ func (l *logContext) LogMode(lvl logger.LogLevel) logger.Interface {
 }
 
 func (l logContext) Info(_ context.Context, msg string, data ...interface{}) {
-	level.Info(l.logger).Log(log.CallerName, utils.FileWithLineNum(), "msg", fmt.Sprintf(msg, data...))
+	level.Info(l.logger).Log(log.CallerName, log.CallerFormatter(utils.FileWithLineNum()), "msg", fmt.Sprintf(msg, data...))
 }
 
 func (l logContext) Warn(_ context.Context, msg string, data ...interface{}) {
-	level.Warn(l.logger).Log(log.CallerName, utils.FileWithLineNum(), "msg", fmt.Sprintf(msg, data...))
+	level.Warn(l.logger).Log(log.CallerName, log.CallerFormatter(utils.FileWithLineNum()), "msg", fmt.Sprintf(msg, data...))
 }
 
 func (l logContext) Error(_ context.Context, msg string, data ...interface{}) {
-	level.Error(l.logger).Log(log.CallerName, utils.FileWithLineNum(), "msg", fmt.Sprintf(msg, data...))
+	level.Error(l.logger).Log(log.CallerName, log.CallerFormatter(utils.FileWithLineNum()), "msg", fmt.Sprintf(msg, data...))
 }
 
 func (l logContext) Trace(ctx context.Context, begin time.Time, fc func() (string, int64), err error) {
@@ -82,13 +82,13 @@ func (l logContext) Trace(ctx context.Context, begin time.Time, fc func() (strin
 	switch {
 	case err != nil && err != gorm.ErrRecordNotFound:
 		span.SetStatus(codes.Error, err.Error())
-		level.Error(l.logger).Log(log.CallerName, utils.FileWithLineNum(), "msg", "SQL execution exception", log.WrapKeyName("errorMsg"), err, log.WrapKeyName("sql"), sql, log.WrapKeyName("execTime"), float64(elapsed.Nanoseconds())/1e6, log.WrapKeyName("rowReturnCount"), rows)
+		level.Error(l.logger).Log(log.CallerName, log.CallerFormatter(utils.FileWithLineNum()), "msg", "SQL execution exception", log.WrapKeyName("errorMsg"), err, log.WrapKeyName("sql"), sql, log.WrapKeyName("execTime"), float64(elapsed.Nanoseconds())/1e6, log.WrapKeyName("rowReturnCount"), rows)
 	case elapsed > l.slowThreshold && l.slowThreshold != 0:
 		span.SetStatus(codes.Ok, "")
-		level.Warn(l.logger).Log(log.CallerName, utils.FileWithLineNum(), "msg", "exec SQL query", log.WrapKeyName("sql"), sql, log.WrapKeyName("execTime"), float64(elapsed.Nanoseconds())/1e6, log.WrapKeyName("rowReturnCount"), rows)
+		level.Warn(l.logger).Log(log.CallerName, log.CallerFormatter(utils.FileWithLineNum()), "msg", "exec SQL query", log.WrapKeyName("sql"), sql, log.WrapKeyName("execTime"), float64(elapsed.Nanoseconds())/1e6, log.WrapKeyName("rowReturnCount"), rows)
 	default:
 		span.SetStatus(codes.Ok, "")
-		level.Debug(l.logger).Log(log.CallerName, utils.FileWithLineNum(), "msg", "exec SQL query", log.WrapKeyName("sql"), sql, log.WrapKeyName("execTime"), float64(elapsed.Nanoseconds())/1e6, log.WrapKeyName("rowReturnCount"), rows)
+		level.Debug(l.logger).Log(log.CallerName, log.CallerFormatter(utils.FileWithLineNum()), "msg", "exec SQL query", log.WrapKeyName("sql"), sql, log.WrapKeyName("execTime"), float64(elapsed.Nanoseconds())/1e6, log.WrapKeyName("rowReturnCount"), rows)
 	}
 }
 
